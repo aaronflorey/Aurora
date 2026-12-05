@@ -294,6 +294,7 @@ impl Store {
         if !ui.is_rect_visible(rect) {
             return false;
         }
+        self.queue_ggdeals(it.app_id);
         let dragging = self.wish.drag == Some(it.app_id);
         let hover = if dragging { 0.0 } else { ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1) };
         ui.painter().rect_filled(rect, t.corner_small(), w::mix(t.surface, t.surface_hover, hover));
@@ -361,6 +362,11 @@ impl Store {
             }
             if owned {
                 w::pill(ui, t!("In library"), t.play, t.play.gamma_multiply(0.15));
+            }
+            if let Some((label, url)) = self.ggdeals_badge(it.app_id) {
+                if small_tag(ui, t, &label).on_hover_text(t!("Lowest current official-store price on GG.deals")).clicked() {
+                    crate::links::open_http(&url);
+                }
             }
         });
         if it.review_count > 0 {
@@ -963,6 +969,76 @@ impl Store {
         }
     }
 
+    // ---------- GG.deals price comparison ----------
+
+    /// The detail-page comparison required by GG.deals: official stores and
+    /// keyshops separately, current low and historical low, with attribution.
+    pub(super) fn ggdeals_section(&mut self, ui: &mut Ui, t: &Theme, id: AppId) {
+        let unsupported = store::ggdeals::region(&self.locale.0).is_none();
+        let missing_key = self.ggdeals_key.trim().is_empty();
+        if !unsupported && !missing_key {
+            self.queue_ggdeals(id);
+        }
+        let state = self.ggdeals.get(&id).cloned();
+        let mut attribution = "https://gg.deals/".to_string();
+        w::card(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(w::text(icons::TAG, 20.0, t.accent));
+                ui.label(w::text_bold(t!("GG.deals price comparison"), 17.0, t.text));
+            });
+            ui.add_space(8.0);
+            if unsupported {
+                ui.label(w::text(t!("GG.deals prices aren't available for this Steam region."), 13.0, t.text_dim));
+            } else if missing_key {
+                ui.add(egui::Label::new(w::text(t!("Add a free GG.deals API key in Settings → Store preferences to compare official-store and keyshop prices."), 13.0, t.text_dim)).wrap());
+                if ui.link(w::text(t!("Get a key"), 12.5, t.accent)).clicked() {
+                    crate::links::open_http("https://gg.deals/settings/");
+                }
+            } else if let Some(slot) = state {
+                match snapshot(&slot) {
+                    None => {
+                        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 76.0), Sense::hover());
+                        w::skeleton(ui, t, r, t.corner_small());
+                    }
+                    Some(Err(e)) => {
+                        ui.label(w::text(t!("GG.deals prices aren't available: {error}", error = e), 13.0, t.text_faint));
+                    }
+                    Some(Ok(None)) => {
+                        ui.label(w::text(t!("GG.deals doesn't have pricing for this game."), 13.0, t.text_dim));
+                    }
+                    Some(Ok(Some(game))) => {
+                        attribution = game.url.clone();
+                        let price = |p: Option<u64>| p.map(|c| store::Price::format(c, &game.prices.currency)).unwrap_or_else(|| "—".into());
+                        egui::Grid::new(("ggdeals-prices", id)).num_columns(3).spacing(vec2(24.0, 7.0)).show(ui, |ui| {
+                            ui.label("");
+                            ui.label(w::text_semibold(t!("Current lowest"), 12.5, t.text_dim));
+                            ui.label(w::text_semibold(t!("Historical low"), 12.5, t.text_dim));
+                            ui.end_row();
+                            ui.label(w::text_semibold(t!("Official stores"), 13.0, t.text));
+                            ui.label(w::text(price(game.prices.current_retail), 13.0, t.text));
+                            ui.label(w::text(price(game.prices.historical_retail), 13.0, t.text_dim));
+                            ui.end_row();
+                            ui.label(w::text_semibold(t!("Keyshops"), 13.0, t.text));
+                            ui.label(w::text(price(game.prices.current_keyshops), 13.0, t.text));
+                            ui.label(w::text(price(game.prices.historical_keyshops), 13.0, t.text_dim));
+                            ui.end_row();
+                        });
+                        ui.add_space(6.0);
+                        ui.label(w::text(t!("Keyshop prices can exclude fees and aren't Steam checkout prices."), 12.0, t.text_faint));
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(w::text(t!("Price data:"), 12.0, t.text_faint));
+                if ui.link(w::text("GG.deals", 12.0, t.accent)).clicked() {
+                    crate::links::open_http(&attribution);
+                }
+            });
+        });
+    }
+
     // ---------- price history ----------
 
     /// Remember the prices we see, so there's a history even without IsThereAnyDeal.
@@ -1218,7 +1294,7 @@ fn wishlist_filter_count(v: &WishView) -> usize {
 }
 
 /// Compact clickable tag pill for Browse / Wishlist rows.
-fn small_tag(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
+pub(super) fn small_tag(ui: &mut Ui, t: &Theme, text: &str) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), w::font_semibold(11.0), t.text_dim);
     let (r, resp) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
