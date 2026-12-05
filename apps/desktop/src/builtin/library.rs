@@ -1733,14 +1733,10 @@ impl Library {
         let width = ui.available_width() - 6.0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            let search_width = (width - 76.0).max(80.0);
+            let search_width = (width - 38.0).max(80.0);
             w::search(ui, t, &mut self.search, t!("Search games"), search_width);
             if w::icon_button(ui, t, icons::CLOCK, t!("Sort by recent activity"), self.recent_order, 0).clicked() {
                 self.toggle_recent_order();
-            }
-            let installed_on = self.filter == Filter::Installed;
-            if w::icon_button(ui, t, icons::PLAY, t!("Ready to play"), installed_on, 0).clicked() {
-                self.toggle_ready_to_play();
             }
         });
         ui.add_space(6.0);
