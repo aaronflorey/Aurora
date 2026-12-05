@@ -4,6 +4,7 @@
 
 use crate::{Error, Result, StoreClient, html};
 use model::AppId;
+use serde::Deserialize;
 use std::collections::HashMap;
 
 const API: &str = "https://api.gg.deals/v1/prices/by-steam-app-id/";
@@ -76,7 +77,7 @@ pub(crate) async fn prices(client: &StoreClient, key: &str, ids: &[AppId]) -> Re
     for batch in batches(ids) {
         let joined = batch.iter().map(|id| id.to_string()).collect::<Vec<_>>().join(",");
         let request = client.http.get(API).query(&[("ids", joined.as_str()), ("key", key), ("region", region)]);
-        let raw: serde_json::Value = client.cached_json(request, PRICES_FOR).await.map_err(redact_key)?;
+        let raw: RawResponse = client.cached_json(request, PRICES_FOR).await.map_err(redact_key)?;
         let mut parsed = parse_response(raw).map_err(|e| scrub_key(e, key))?;
         for id in batch {
             out.insert(id, parsed.remove(&id).unwrap_or(None));
@@ -94,12 +95,20 @@ fn batches(ids: &[AppId]) -> Vec<Vec<AppId>> {
     ids.chunks(BATCH).map(<[_]>::to_vec).collect()
 }
 
-fn parse_response(raw: serde_json::Value) -> Result<HashMap<AppId, Option<GamePrices>>> {
-    if raw.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
-        let message = raw.pointer("/data/message").and_then(serde_json::Value::as_str).unwrap_or("the request was rejected");
+#[derive(Debug, Deserialize)]
+struct RawResponse {
+    #[serde(default)]
+    success: bool,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+fn parse_response(raw: RawResponse) -> Result<HashMap<AppId, Option<GamePrices>>> {
+    if !raw.success {
+        let message = raw.data.pointer("/message").and_then(serde_json::Value::as_str).unwrap_or("the request was rejected");
         return Err(Error::GgDeals(message.to_string()));
     }
-    let data = raw.get("data").and_then(serde_json::Value::as_object).ok_or_else(|| Error::GgDeals("unexpected response".into()))?;
+    let data = raw.data.as_object().ok_or_else(|| Error::GgDeals("unexpected response".into()))?;
     let mut out = HashMap::new();
     for (key, value) in data {
         let Ok(id) = key.parse::<AppId>() else { continue };
@@ -235,7 +244,7 @@ mod tests {
 
     #[test]
     fn parses_documented_prices_and_unknown_games() {
-        let parsed = parse_response(fixture()).unwrap();
+        let parsed = parse_response(serde_json::from_value(fixture()).unwrap()).unwrap();
         let game = parsed[&1091500].as_ref().unwrap();
         assert_eq!(game.title, "Cyberpunk 2077");
         assert_eq!(game.url, "https://gg.deals/game/cyberpunk-2077/");
@@ -276,10 +285,11 @@ mod tests {
 
     #[test]
     fn logical_failures_are_errors() {
-        let error = parse_response(json!({
+        let error = parse_response(serde_json::from_value(json!({
             "success": false,
             "data": {"name": "Bad Request", "message": "Invalid key.", "code": 400, "status": 400}
         }))
+        .unwrap())
         .unwrap_err();
         assert!(error.to_string().contains("Invalid key"));
     }
