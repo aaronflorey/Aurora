@@ -534,7 +534,7 @@ struct Online {
     /// out of date.
     apps_fresh: bool,
     /// Owned packages and their access tokens, as Steam last sent them.
-    licenses: Vec<(u32, u64)>,
+    licenses: Vec<pics::License>,
     /// Games whose files are being verified, with the check's progress.
     verifying: HashMap<AppId, std::sync::Arc<local::manage::Progress>>,
     limit_kbps: u64,
