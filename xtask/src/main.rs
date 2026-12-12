@@ -3,6 +3,7 @@
 //!   cargo xtask package          release in target/package/dist: the setup
 //!                                (with the app inside), a portable zip and
 //!                                SHA256SUMS.txt. The release workflows run it.
+//!                                Off Windows it cross-compiles with MinGW-w64.
 //!   cargo xtask steamclient32    the 32-bit steamclient DLL for 32-bit games,
 //!     [--release]                where a debug/release build of the app finds it.
 
@@ -61,12 +62,12 @@ fn copy(from: &Path, to: &Path) -> Result {
 /// A 32-bit MinGW gcc: SIR_MINGW32 (its bin folder), i686-w64-mingw32-gcc
 /// on PATH, or the usual install folders (WinLibs in C:\tools, MSYS2).
 fn gcc32() -> Option<PathBuf> {
-    let exe = "i686-w64-mingw32-gcc.exe";
+    let exe = format!("i686-w64-mingw32-gcc{}", std::env::consts::EXE_SUFFIX);
     if let Some(dir) = std::env::var_os("SIR_MINGW32") {
-        return Some(Path::new(&dir).join(exe)).filter(|p| p.exists());
+        return Some(Path::new(&dir).join(&exe)).filter(|p| p.exists());
     }
     let usual = [r"C:\tools\winlibs32\mingw32\bin", r"C:\msys64\mingw32\bin", r"C:\mingw32\bin"].map(PathBuf::from);
-    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).chain(usual).map(|d| d.join(exe)).find(|p| p.exists())
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).chain(usual).map(|d| d.join(&exe)).find(|p| p.exists())
 }
 
 /// Build the steamclient DLL for 32-bit games with a 32-bit MinGW. The app
@@ -74,16 +75,21 @@ fn gcc32() -> Option<PathBuf> {
 fn steamclient32(release: bool) -> Result<PathBuf> {
     let root = root();
     let gcc = gcc32().ok_or("no 32-bit MinGW found: install one (e.g. WinLibs i686) and set SIR_MINGW32 to its bin folder")?;
-    let status = Command::new("rustup").args(["target", "add", "i686-pc-windows-gnu"]).status();
-    if !status.is_ok_and(|s| s.success()) {
-        return Err("rustup target add i686-pc-windows-gnu failed".into());
-    }
+    add_target("i686-pc-windows-gnu")?;
     let mut args = vec!["build", "-p", "steamclient", "--target", "i686-pc-windows-gnu"];
     if release {
         args.push("--release");
     }
-    cargo(&root, &args, &[("CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER", gcc.as_os_str())], gcc.parent())?;
+    // Windows needs the 32-bit tools ahead of the 64-bit ones; elsewhere they
+    // are prefixed, and prepending /usr/bin could shadow the rustup toolchain.
+    let tools = gcc.parent().filter(|_| cfg!(windows));
+    cargo(&root, &args, &[("CARGO_TARGET_I686_PC_WINDOWS_GNU_LINKER", gcc.as_os_str())], tools)?;
     Ok(root.join("target").join("i686-pc-windows-gnu").join(if release { "release" } else { "debug" }).join("steamclient.dll"))
+}
+
+fn add_target(target: &str) -> Result {
+    let status = Command::new("rustup").args(["target", "add", target]).status();
+    if status.is_ok_and(|s| s.success()) { Ok(()) } else { Err(format!("rustup target add {target} failed")) }
 }
 
 fn package() -> Result {
@@ -99,8 +105,16 @@ fn package() -> Result {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
 
-    cargo(&root, &["build", "--release", "-p", "aurora", "-p", "steamclient", "-p", "steamhost", "-p", "html_helper"], &[], None)?;
-    let release = root.join("target").join("release");
+    // Windows builds for its host toolchain; anything else cross-compiles.
+    let (target, release): (&[&str], _) = if cfg!(windows) {
+        (&[], root.join("target").join("release"))
+    } else {
+        add_target("x86_64-pc-windows-gnu")?;
+        (&["--target", "x86_64-pc-windows-gnu"], root.join("target").join("x86_64-pc-windows-gnu").join("release"))
+    };
+
+    let app = ["build", "--release", "-p", "aurora", "-p", "steamclient", "-p", "steamhost", "-p", "html_helper"];
+    cargo(&root, &[&app[..], target].concat(), &[], None)?;
     copy(&release.join("aurora.exe"), &stage.join("aurora.exe"))?;
     copy(&release.join("steamclient.dll"), &stage.join("steamclient.dll"))?;
     // The headless Steam host for Steam-DRM games (loads the user's own
@@ -143,7 +157,8 @@ fn package() -> Result {
     let payload = pkg.join("payload.zip");
     zip_dir(&stage, &payload)?;
 
-    cargo(&root, &["build", "--release", "-p", "installer"], &[("SIR_PAYLOAD", payload.as_os_str())], None)?;
+    let setup = ["build", "--release", "-p", "installer"];
+    cargo(&root, &[&setup[..], target].concat(), &[("SIR_PAYLOAD", payload.as_os_str())], None)?;
     copy(&release.join("Aurora-Setup.exe"), &dist.join(format!("Aurora-Setup-{version}.exe")))?;
     copy(&payload, &dist.join(format!("Aurora-{version}-portable.zip")))?;
 

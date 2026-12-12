@@ -1,0 +1,3 @@
+[tasks.installer]
+description = "Build the Windows setup, portable zip and SHA256SUMS.txt into target/package/dist"
+run = "cargo xtask package"
