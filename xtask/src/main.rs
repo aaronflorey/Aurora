@@ -92,6 +92,26 @@ fn add_target(target: &str) -> Result {
     if status.is_ok_and(|s| s.success()) { Ok(()) } else { Err(format!("rustup target add {target} failed")) }
 }
 
+/// The DLL aurora-html-helper.exe loads at startup. MinGW builds can't link it
+/// statically, so it ships next to the helper, taken from the locked crate.
+fn webview2_loader(root: &Path) -> Result<PathBuf> {
+    let out = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .current_dir(root)
+        .args(["metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-gnu"])
+        .output()
+        .map_err(|e| format!("cargo metadata: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let metadata: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("cargo metadata: {e}"))?;
+    metadata["packages"]
+        .as_array()
+        .and_then(|packages| packages.iter().find(|p| p["name"] == "webview2-com-sys"))
+        .and_then(|p| p["manifest_path"].as_str())
+        .map(|manifest| Path::new(manifest).with_file_name("x64").join("WebView2Loader.dll"))
+        .ok_or_else(|| "webview2-com-sys is not among the dependencies".into())
+}
+
 fn package() -> Result {
     let root = root();
     let version = version(&root)?;
@@ -122,6 +142,7 @@ fn package() -> Result {
     copy(&release.join("steamhost.exe"), &stage.join("steamhost.exe"))?;
     // On-demand WebView2 helper for games that call ISteamHTMLSurface::LoadURL.
     copy(&release.join("aurora-html-helper.exe"), &stage.join("aurora-html-helper.exe"))?;
+    copy(&webview2_loader(&root)?, &stage.join("WebView2Loader.dll"))?;
     // SDL3 reads PlayStation, Switch and other non-Xbox controllers for games
     // (crates/client/src/pads.rs). Prefer SIR_SDL3 if set, otherwise use the
     // vendored official build and include its zlib license notice.
