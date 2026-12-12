@@ -4842,6 +4842,7 @@ mod reorder_tests {
             active_req: None,
             downloads_restored: false,
             apps_fresh: false,
+            licenses: Vec::new(),
             verifying: HashMap::new(),
             active: None,
             limit_kbps: 0,

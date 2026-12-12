@@ -1669,6 +1669,7 @@
 "Allow background processing of Vulkan shaders" = "Permitir el procesamiento en segundo plano de shaders de Vulkan"
 "Steam compiles downloaded shaders while it's open and idle." = "Steam compila los shaders descargados mientras está abierto e inactivo."
 "Compatibility" = "Compatibilidad"
+"Proton prefix" = "Prefijo de Proton"
 "Run with this Proton:" = "Ejecutar con este Proton:"
 "Default ({tool})" = "Predeterminado ({tool})"
 "Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora." = "Los tráileres necesitan FFmpeg. Instala el paquete ffmpeg y reinicia Aurora."

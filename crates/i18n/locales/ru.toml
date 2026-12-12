@@ -1787,6 +1787,7 @@
 "Allow background processing of Vulkan shaders" = "Разрешить фоновую обработку шейдеров Vulkan"
 "Steam compiles downloaded shaders while it's open and idle." = "Steam компилирует загруженные шейдеры, когда открыт и простаивает."
 "Compatibility" = "Совместимость"
+"Proton prefix" = "Префикс Proton"
 "Run with this Proton:" = "Запускать с этой версией Proton:"
 "Default ({tool})" = "По умолчанию ({tool})"
 "Trailers need FFmpeg. Install the ffmpeg package, then restart Aurora." = "Для трейлеров нужен FFmpeg. Установите пакет ffmpeg и перезапустите Aurora."
