@@ -32,6 +32,8 @@ pub enum Error {
     UnsupportedRegion,
     #[error("GG.deals price lookup failed: {0}")]
     GgDeals(String),
+    #[error("unexpected answer from Steam: {0}")]
+    Unexpected(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
