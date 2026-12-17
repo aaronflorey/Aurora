@@ -1,3 +1,8 @@
 [tasks.installer]
 description = "Build the Windows setup, portable zip and SHA256SUMS.txt into target/package/dist"
 run = "cargo xtask package"
+
+[env]
+# Loro's Windows library is built for the GNU ABI, so MSVC cannot link it.
+CC = "{% if os() == 'windows' %}zig c++{% else %}{{ env.CC | default(value='cc') }}{% endif %}"
+CXX = "{% if os() == 'windows' %}zig c++{% else %}{{ env.CXX | default(value='c++') }}{% endif %}"

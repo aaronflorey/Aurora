@@ -11,6 +11,12 @@
 
 use std::io::{self, Write};
 
+// MSVC builds link WebView2LoaderStatic.lib, which calls registry and ETW APIs
+// without naming the library that provides them.
+#[cfg(all(windows, target_env = "msvc"))]
+#[link(name = "advapi32")]
+unsafe extern "system" {}
+
 fn emit(line: &str) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{line}");
