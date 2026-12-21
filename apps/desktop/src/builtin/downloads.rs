@@ -186,7 +186,8 @@ impl Extension for Downloads {
                     ui.add_space(8.0);
                 }
                 for g in &queue {
-                    row(ui, &t, ctx, g.app_id, &g.name, &if g.state == InstallState::Downloading { t!("Downloading").to_string() } else { t!("Update required").to_string() }, &ui::bytes(g.size_on_disk), true);
+                    let size = updates.iter().find(|u| u.0 == g.app_id).and_then(|u| u.2).map(ui::bytes).unwrap_or_default();
+                    row(ui, &t, ctx, g.app_id, &g.name, &if g.state == InstallState::Downloading { t!("Downloading").to_string() } else { t!("Update required").to_string() }, &size, true);
                 }
                 ui.add_space(20.0);
 
@@ -693,7 +694,8 @@ fn row(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, app_id: u32, name: &str, status: &
     c.vertical(|ui| {
         ui.add_space(14.0);
         ui.label(w::text_semibold(name, 15.0, t.text));
-        ui.label(w::text(format!("{status}  ·  {size}"), 12.5, if pending { t.away } else { t.text_dim }));
+        let detail = if size.is_empty() { status.to_string() } else { format!("{status}  ·  {size}") };
+        ui.label(w::text(detail, 12.5, if pending { t.away } else { t.text_dim }));
     });
     c.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if pending {

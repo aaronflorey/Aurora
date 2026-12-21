@@ -2095,7 +2095,7 @@ fn downloads(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 paint::skeleton(ui, &f.t, art_r, paint::radius(10.0 * s));
             }
             paint::line(&p, pos2(art_r.right() + 24.0 * s, row.center().y - 4.0 * s), Align2::LEFT_BOTTOM, name, w::font_semibold(23.0 * s), f.t.text, (width - 520.0 * s).max(160.0 * s));
-            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, t!("Update required · {size}", size = ui::bytes(*size)), w::font(18.0 * s), f.t.away);
+            p.text(pos2(art_r.right() + 24.0 * s, row.center().y + 4.0 * s), Align2::LEFT_TOP, size.map_or_else(|| t!("Update required").to_string(), |b| t!("Update required · {size}", size = ui::bytes(b)).to_string()), w::font(18.0 * s), f.t.away);
             let upd_label = t!("Update");
             let upd_w = paint::pill_width(ui, true, upd_label, s);
             let (_, hit) = button(bp, ui, f, Id::unique(("bp-upd-go", *uid)), pos2(row.right() - 22.0 * s - upd_w, row.center().y - 36.0 * s), upd_w, Some(icons::DOWNLOAD), upd_label, Kind::Primary, None);

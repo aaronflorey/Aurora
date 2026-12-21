@@ -108,6 +108,8 @@ pub struct State {
     pub achievement_list: crate::read_cache::ReadCache<AppId, Result<Vec<model::Achievement>, String>, 64>,
     pub downloads: HashMap<AppId, model::DownloadStatus>,
     pub download_queue: Vec<AppId>,
+    /// Download sizes of pending updates.
+    pub update_sizes: HashMap<AppId, (crate::download::UpdateSizeKey, Result<Option<u64>, String>)>,
     pub wishlist: Option<Vec<(AppId, u64)>>,
     pub cart: Option<Vec<model::CartLine>>,
     pub license_count: usize,
@@ -785,6 +787,9 @@ impl State {
                 self.downloads.insert(d.app_id, d.clone());
             }
             Event::DownloadQueue(q) => self.download_queue = q.clone(),
+            Event::UpdateSize { key, bytes } => {
+                self.update_sizes.insert(key.req.app_id, (key.clone(), bytes.clone()));
+            }
             Event::VerifyFinished { app_id, .. } => {
                 if self.downloads.get(app_id).is_some_and(|d| d.verifying()) {
                     self.downloads.remove(app_id);

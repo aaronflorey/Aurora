@@ -309,6 +309,8 @@ pub struct Library {
     uninstalling: HashMap<AppId, Uninstalling>,
     /// Installed build and branch per game, read from disk now and then.
     builds: HashMap<AppId, (std::time::Instant, u64, String)>,
+    /// Update sizes asked for, and when.
+    size_requests: HashMap<AppId, (client::download::UpdateSizeKey, std::time::Instant)>,
     reports: HashMap<AppId, VerifyReport>,
     pending: Option<String>,
     events: HashMap<AppId, news::EventsSlot>,
@@ -3118,11 +3120,17 @@ impl Library {
     /// `platform`: the build to download ("windows", "linux"; empty keeps
     /// the installed one, else Windows).
     fn queue_install_as(&mut self, ctx: &mut Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) {
+        let req = self.install_request(ctx, id, library, platform);
+        ctx.send(Command::Install(req));
+        ctx.toast(t!("Added to downloads"));
+    }
+
+    fn install_request(&self, ctx: &Ctx, id: AppId, library: Option<std::path::PathBuf>, platform: String) -> client::download::InstallRequest {
         let s = self.games.get(&id).cloned().unwrap_or_default();
         let library = library.or_else(|| ctx.local.libraries.first().cloned()).unwrap_or_else(|| ctx.local.steam_root.clone());
         let steam_root = if ctx.local.steam_root.as_os_str().is_empty() { library.clone() } else { ctx.local.steam_root.clone() };
         let language = if s.language.is_empty() { i18n::language().steam_name().to_string() } else { s.language.clone() };
-        ctx.send(Command::Install(client::download::InstallRequest {
+        client::download::InstallRequest {
             app_id: id,
             library,
             steam_root,
@@ -3131,8 +3139,7 @@ impl Library {
             skip_dlc: s.disabled_dlc.iter().copied().collect(),
             add_dlc: s.enabled_dlc.iter().copied().collect(),
             platform,
-        }));
-        ctx.toast(t!("Added to downloads"));
+        }
     }
 
     fn add_shortcut(&mut self, ctx: &mut Ctx, id: AppId, g: &InstalledGame) {
@@ -3688,6 +3695,12 @@ impl Library {
         if g.state == model::InstallState::UpdateRequired {
             return true;
         }
+        let (build, branch) = self.installed_build(g);
+        let latest = latest_build(ctx, g.app_id, &branch);
+        build != 0 && latest != 0 && latest != build
+    }
+
+    fn installed_build(&mut self, g: &InstalledGame) -> (u64, String) {
         let now = std::time::Instant::now();
         let stale = self.builds.get(&g.app_id).is_none_or(|(t, _, _)| now.duration_since(*t).as_secs() > 10);
         if stale {
@@ -3695,8 +3708,23 @@ impl Library {
             self.builds.insert(g.app_id, (now, build, branch));
         }
         let (_, build, branch) = &self.builds[&g.app_id];
-        let latest = ctx.state.apps.as_ref().and_then(|a| a.get(&g.app_id)).and_then(|o| o.branches.iter().find(|b| &b.name == branch)).map(|b| b.build_id).unwrap_or(0);
-        *build != 0 && latest != 0 && latest != *build
+        (*build, branch.clone())
+    }
+
+    /// What updating `g` will download, once known. Asks for it if needed.
+    fn update_size(&mut self, ctx: &Ctx, g: &InstalledGame) -> Option<u64> {
+        let req = self.install_request(ctx, g.app_id, Some(g.library.clone()), String::new());
+        let latest_build = latest_build(ctx, g.app_id, &req.branch);
+        let key = client::download::UpdateSizeKey { installed_build: self.installed_build(g).0, latest_build, req };
+        let known = ctx.state.update_sizes.get(&g.app_id).filter(|(k, _)| *k == key).map(|(_, bytes)| bytes);
+        let wanted = self.size_requests.get(&g.app_id).is_none_or(|(k, asked)| {
+            *k != key || (matches!(known, Some(Err(_))) && asked.elapsed().as_secs() > 60)
+        });
+        if wanted && ctx.state.link == client::Link::Online {
+            ctx.send(Command::LoadUpdateSize(key.clone()));
+            self.size_requests.insert(g.app_id, (key, std::time::Instant::now()));
+        }
+        known.and_then(|b| b.as_ref().ok().copied().flatten())
     }
 
     fn launch_args_for(&self, id: AppId) -> client::LaunchArgs {
@@ -6161,7 +6189,8 @@ impl Library {
         self.queue_install(ctx, id, Some(library));
     }
 
-    pub(crate) fn games_needing_update(&mut self, ctx: &Ctx) -> Vec<(AppId, String, u64, std::path::PathBuf)> {
+    /// The third field is the update's download size, once known.
+    pub(crate) fn games_needing_update(&mut self, ctx: &Ctx) -> Vec<(AppId, String, Option<u64>, std::path::PathBuf)> {
         let busy = |id: AppId| {
             ctx.state
                 .downloads
@@ -6173,13 +6202,18 @@ impl Library {
         let mut out = Vec::new();
         for g in games {
             if !busy(g.app_id) && self.needs_update(ctx, &g) {
+                let size = self.update_size(ctx, &g);
                 let name = ctx.state.app_name(g.app_id).map(String::from).unwrap_or(g.name);
-                out.push((g.app_id, name, g.size_on_disk, g.library));
+                out.push((g.app_id, name, size, g.library));
             }
         }
         out.sort_by(|a, b| model::cmp_ignore_case(&a.1, &b.1));
         out
     }
+}
+
+fn latest_build(ctx: &Ctx, id: AppId, branch: &str) -> u64 {
+    ctx.state.apps.as_ref().and_then(|a| a.get(&id)).and_then(|o| o.branches.iter().find(|b| b.name == branch)).map_or(0, |b| b.build_id)
 }
 
 #[derive(Clone, Default)]

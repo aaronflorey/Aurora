@@ -328,6 +328,8 @@ pub enum Command {
     ActivateKey { key: String },
     /// Install or update a game (queued; one download runs at a time).
     Install(download::InstallRequest),
+    /// Work out what a pending update will download.
+    LoadUpdateSize(download::UpdateSizeKey),
     PauseDownload { app_id: AppId },
     ResumeDownload { app_id: AppId },
     CancelDownload { app_id: AppId },
@@ -531,6 +533,7 @@ impl std::fmt::Debug for Command {
             Command::CheckAchievementUnlocks { app_id, .. } => f.debug_struct("CheckAchievementUnlocks").field("app_id", app_id).finish(),
             Command::ActivateKey { .. } => f.debug_struct("ActivateKey").field("key", &"[REDACTED]").finish(),
             Command::Install(req) => f.debug_tuple("Install").field(req).finish(),
+            Command::LoadUpdateSize(key) => f.debug_tuple("LoadUpdateSize").field(key).finish(),
             Command::PauseDownload { app_id } => f.debug_struct("PauseDownload").field("app_id", app_id).finish(),
             Command::ResumeDownload { app_id } => f.debug_struct("ResumeDownload").field("app_id", app_id).finish(),
             Command::CancelDownload { app_id } => f.debug_struct("CancelDownload").field("app_id", app_id).finish(),
@@ -754,6 +757,7 @@ pub enum Event {
     /// Download regions, fastest first.
     Regions(Vec<model::DownloadRegion>),
     DownloadQueue(Vec<AppId>),
+    UpdateSize { key: download::UpdateSizeKey, bytes: Result<Option<u64>, String> },
     DownloadFinished { app_id: AppId, result: Result<String, String> },
     WorkshopUnsubscribed { file_id: u64, result: Result<(), String> },
     WorkshopResults { request_id: u64, total: u64, items: Vec<model::WorkshopEntry> },

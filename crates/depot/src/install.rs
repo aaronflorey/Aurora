@@ -12,7 +12,7 @@ use crate::manifest::{Chunk, FileEntry, Manifest};
 use crate::{Error, Result, chunk, crypto};
 use futures_util::StreamExt;
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
@@ -97,6 +97,44 @@ struct Work {
     chunk: Chunk,
     /// Where an identical chunk sits in the currently installed file.
     reuse_from: Option<(PathBuf, u64)>,
+}
+
+// A file can be in more than one depot (a language or platform depot
+// replacing a base file). Like Steam, the later depot's copy wins; the
+// earlier one is skipped, so the file is never written (and its temporary
+// file renamed) twice.
+fn file_key(name: &str) -> String {
+    name.replace('\\', "/").to_lowercase()
+}
+
+fn file_owners(jobs: &[DepotJob]) -> HashMap<String, usize> {
+    let mut owner = HashMap::new();
+    for (i, job) in jobs.iter().enumerate() {
+        for f in job.manifest.files.iter().filter(|f| !f.directory) {
+            owner.insert(file_key(&f.name), i);
+        }
+    }
+    owner
+}
+
+/// Bytes [`install`] will fetch for an update, judged from the manifests
+/// alone: the installed files are taken to match their old manifest.
+pub fn download_size(jobs: &[DepotJob]) -> u64 {
+    let owner = file_owners(jobs);
+    let mut total = 0;
+    for (i, job) in jobs.iter().enumerate() {
+        let old = || job.old.iter().flat_map(|m| &m.files).filter(|f| !f.directory && f.link.is_none());
+        let old_files: HashMap<String, &[u8]> = old().map(|f| (file_key(&f.name), f.sha.as_slice())).collect();
+        let old_chunks: HashSet<&[u8]> = old().flat_map(|f| &f.chunks).filter(|c| c.sha.len() == 20).map(|c| c.sha.as_slice()).collect();
+        for f in job.manifest.files.iter().filter(|f| !f.directory && f.link.is_none()) {
+            let key = file_key(&f.name);
+            if owner.get(&key) != Some(&i) || (f.sha.len() == 20 && old_files.get(&key) == Some(&f.sha.as_slice())) {
+                continue;
+            }
+            total += f.chunks.iter().filter(|c| !old_chunks.contains(c.sha.as_slice())).map(|c| c.compressed as u64).sum::<u64>();
+        }
+    }
+    total
 }
 
 fn sha1_file_with_buf(path: &Path, buf: &mut [u8]) -> Option<Vec<u8>> {
@@ -295,17 +333,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
         fs::create_dir_all(dir)?;
         ensure_real_dir(dir)?;
 
-        // A file can be in more than one depot (a language or platform depot
-        // replacing a base file). Like Steam, the later depot's copy wins; the
-        // earlier one is skipped, so the file is never written (and its
-        // temporary file renamed) twice.
-        let key_of = |name: &str| name.replace('\\', "/").to_lowercase();
-        let mut owner: HashMap<String, usize> = HashMap::new();
-        for (i, job) in jobs.iter().enumerate() {
-            for f in job.manifest.files.iter().filter(|f| !f.directory) {
-                owner.insert(key_of(&f.name), i);
-            }
-        }
+        let owner = file_owners(&jobs);
 
         // Plan: which files need work, and where each chunk comes from.
         let mut files: Vec<(PathBuf, String, FileEntry)> = Vec::new();
@@ -325,7 +353,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                 if !is_reg {
                     continue;
                 }
-                old_files.insert(key_of(&f.name), f);
+                old_files.insert(file_key(&f.name), f);
                 for c in &f.chunks {
                     if c.sha.len() == 20 {
                         old_chunks.entry(c.sha.as_slice()).or_insert_with(|| (old_path.clone(), c.offset));
@@ -339,7 +367,7 @@ pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: A
                     ensure_real_dir(&path)?;
                     continue;
                 }
-                let fkey = key_of(&f.name);
+                let fkey = file_key(&f.name);
                 if f.link.is_some() || owner.get(&fkey) != Some(&job_index) {
                     continue;
                 }
@@ -937,5 +965,28 @@ mod security_tests {
         let res = install(Arc::new(Cdn::new(vec![])), &dir, vec![job], Arc::new(Progress::default())).await;
         assert!(res.is_err(), "empty SHA must not skip verification");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    #[test]
+    fn download_size_counts_only_new_chunks() {
+        let chunk = |id: u8, compressed| Chunk { sha: vec![id; 20], offset: 0, size: 100, compressed };
+        let file = |name: &str, sha: u8, chunks| FileEntry { name: name.into(), size: 100, sha: vec![sha; 20], chunks, directory: false, executable: false, link: None };
+        let manifest = |files| Manifest { files, ..Default::default() };
+        let old = manifest(vec![file("same", 1, vec![chunk(1, 10)]), file("patched", 2, vec![chunk(2, 20)])]);
+        let new = manifest(vec![
+            file("same", 1, vec![chunk(1, 10)]),
+            file("patched", 3, vec![chunk(2, 20), chunk(3, 30)]),
+            file("added", 4, vec![chunk(4, 40)]),
+            file("overridden", 5, vec![chunk(5, 50)]),
+        ]);
+        let base = DepotJob { depot: 1, manifest: new, key: Vec::new(), old: Some(old) };
+        let overlay = manifest(vec![file("Overridden", 6, vec![chunk(6, 60)])]);
+        let overlay = DepotJob { depot: 2, manifest: overlay.clone(), key: Vec::new(), old: Some(overlay) };
+        assert_eq!(download_size(&[base, overlay]), 70);
     }
 }

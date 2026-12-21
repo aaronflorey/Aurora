@@ -28,6 +28,14 @@ While signed in, new game builds are found every hour, and Downloads offers to q
 - Check: `cargo test -p client`
 - Upstream changes: keep the hourly refresh; it needs the full license records.
 
+## Pending update sizes
+
+Downloads and Big Picture show what a pending update will download, not the installed size. Manifests cached by the Steam client are decrypted, so updates reuse their chunks and DLC cleanup finds their files.
+
+- Paths: `crates/client/src/download.rs`, `crates/client/src/session.rs`, `crates/depot/src/install.rs`, `apps/desktop/src/builtin/library.rs`, `apps/desktop/src/builtin/downloads.rs`, `apps/desktop/src/bigpicture/screens.rs`
+- Check: `cargo test -p depot -p client -p aurora`
+- Upstream changes: keep the size estimate in step with the install planning.
+
 ## Windows packaging from any host
 
 `mise run installer` builds the Windows setup and portable zip, cross-compiling for `x86_64-pc-windows-gnu` on non-Windows hosts and shipping `WebView2Loader.dll`. Windows builds through mise use Zig as the C and C++ compiler.

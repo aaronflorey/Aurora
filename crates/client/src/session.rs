@@ -659,6 +659,8 @@ async fn online(
     };
     // Publish family snapshots and accepted preferences in order.
     let family_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    // Update sizes are worked out one game at a time.
+    let size_gate = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let me = info.steam_id;
     let mut st = Online {
         conn: conn.clone(),
@@ -1715,6 +1717,7 @@ async fn online(
                         st.save_downloads();
                     }
                 }
+                Some(Command::LoadUpdateSize(key)) => st.load_update_size(key, size_gate.clone(), sink),
                 Some(Command::PauseDownload { app_id }) => {
                     st.auto_paused = false;
                     st.with_progress(app_id, |p| p.paused.store(true, std::sync::atomic::Ordering::Relaxed));
@@ -2553,6 +2556,26 @@ impl Online {
             }
             let _ = sink2;
             let _ = done.send((app_id, msg));
+        });
+    }
+
+    fn load_update_size(&self, key: crate::download::UpdateSizeKey, gate: std::sync::Arc<tokio::sync::Mutex<()>>, sink: &Sink) {
+        let app_id = key.req.app_id;
+        let app = self.apps.get(&app_id).filter(|_| self.link == Link::Online && self.apps_fresh).cloned();
+        let owned: std::collections::HashSet<AppId> = self.apps.keys().copied().collect();
+        let (conn, cell, host, sink) = (self.conn.clone(), self.download_cell.unwrap_or(self.cell_id), self.download_host.clone(), sink.clone());
+        tokio::spawn(async move {
+            let bytes = match app {
+                Some(app) => {
+                    let _turn = gate.lock().await;
+                    crate::download::update_size(conn, app, owned, key.req.clone(), cell, host).await
+                }
+                None => Err("library not loaded yet".into()),
+            };
+            if let Err(e) = &bytes {
+                tracing::debug!("update size of {app_id}: {e}");
+            }
+            sink(Event::UpdateSize { key, bytes });
         });
     }
 

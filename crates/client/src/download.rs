@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InstallRequest {
     pub app_id: AppId,
     /// Library folder (the one that contains `steamapps`).
@@ -27,6 +27,14 @@ pub struct InstallRequest {
     /// installed (updates), else Windows.
     #[serde(default)]
     pub platform: String,
+}
+
+/// Which pending update a download size was worked out for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSizeKey {
+    pub req: InstallRequest,
+    pub installed_build: u64,
+    pub latest_build: u64,
 }
 
 /// The build an install or update downloads: the one asked for, else the
@@ -185,6 +193,102 @@ fn installed_manifests(req: &InstallRequest) -> Vec<(u32, u64)> {
         .unwrap_or_default()
 }
 
+async fn content_network(conn: &Connection, cell_id: u32, preferred_host: Option<String>) -> Result<depot::Cdn, String> {
+    let mut servers = content_servers(conn, cell_id).await?;
+    // A host the player picked goes first (the others stay as fallbacks).
+    if let Some(host) = preferred_host.filter(|h| depot::cdn::valid_host(h)) {
+        servers.retain(|s| s.host != host);
+        servers.insert(0, depot::Server { host, https: true, load: 0.0 });
+    }
+    let cdn = depot::Cdn::new(servers);
+    if cdn.server_count() == 0 {
+        return Err("Steam returned no HTTPS content servers".into());
+    }
+    Ok(cdn)
+}
+
+async fn fetch_manifest(conn: &Connection, cdn: &depot::Cdn, app: AppId, depot: u32, gid: u64, branch: &str, key: &[u8]) -> Result<depot::Manifest, String> {
+    let code = request_code(conn, app, depot, gid, branch).await;
+    let raw = cdn.manifest(depot, gid, code).await.map_err(|e| e.to_string())?;
+    let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
+    manifest.decrypt_names(key).map_err(|e| e.to_string())?;
+    Ok(manifest)
+}
+
+/// An installed depot's manifest from `depotcache`, with readable filenames.
+/// Steam's own copies keep them encrypted, so those need the depot key.
+fn cached_manifest(req: &InstallRequest, depot: u32, gid: u64, key: Option<&[u8]>) -> Option<depot::Manifest> {
+    let raw = std::fs::read(req.steam_root.join("depotcache").join(format!("{depot}_{gid}.manifest"))).ok()?;
+    let mut manifest = depot::Manifest::parse(&raw).ok()?;
+    if manifest.encrypted_names {
+        manifest.decrypt_names(key?).ok()?;
+    }
+    Some(manifest)
+}
+
+/// The cached manifests of installed depots, fetching keys where needed.
+async fn installed_contents(conn: &Connection, app: AppId, req: &InstallRequest, depots: &[(u32, u64)]) -> Vec<depot::Manifest> {
+    let mut out = Vec::new();
+    for &(depot, gid) in depots {
+        let mut manifest = cached_manifest(req, depot, gid, None);
+        if manifest.is_none() {
+            match depot_key(conn, app, depot).await {
+                Ok(key) => manifest = cached_manifest(req, depot, gid, Some(&key)),
+                Err(e) => tracing::warn!("depot {depot}: can't read its file list: {e}"),
+            }
+        }
+        match manifest {
+            Some(m) => out.push(m),
+            None => tracing::warn!("depot {depot}: no usable cached manifest"),
+        }
+    }
+    out
+}
+
+/// Bytes an update of an installed game will download. `None` when that
+/// can't be told ahead of time: no depot changed, or an installed depot's
+/// manifest isn't cached.
+pub async fn update_size(
+    conn: Connection,
+    app: OwnedApp,
+    owned: HashSet<AppId>,
+    req: InstallRequest,
+    cell_id: u32,
+    preferred_host: Option<String>,
+) -> Result<Option<u64>, String> {
+    let old = installed_manifests(&req);
+    let on_disk: HashSet<u32> = old.iter().map(|(d, _)| *d).collect();
+    let depots = pick_depots(&app, &owned, &req, &on_disk);
+    if !depots.iter().any(|d| d.manifest(&req.branch).is_some_and(|(gid, _)| !old.contains(&(d.id, gid)))) {
+        return Ok(None);
+    }
+    let cdn = content_network(&conn, cell_id, preferred_host).await?;
+    let mut jobs = Vec::new();
+    for d in depots {
+        let Some((gid, _)) = d.manifest(&req.branch) else { continue };
+        let key = match depot_key(&conn, app.app_id, d.id).await {
+            Ok(k) => k,
+            Err(DepotKeyError::Excluded(_)) => continue,
+            Err(DepotKeyError::Failed(e)) => return Err(e),
+        };
+        let installed = old.iter().find(|(dep, _)| *dep == d.id).map(|(_, m)| *m);
+        let old_manifest = installed.and_then(|m| cached_manifest(&req, d.id, m, Some(&key)));
+        let manifest = if installed == Some(gid) {
+            // Unchanged: only matters for files it overrides in other depots.
+            match &old_manifest {
+                Some(m) => m.clone(),
+                None => continue,
+            }
+        } else if installed.is_some() && old_manifest.is_none() {
+            return Ok(None);
+        } else {
+            fetch_manifest(&conn, &cdn, app.app_id, d.id, gid, &req.branch, &key).await?
+        };
+        jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest });
+    }
+    Ok(Some(depot::download_size(&jobs)))
+}
+
 pub fn status(app_id: AppId, p: &depot::Progress, speed: u64) -> DownloadStatus {
     DownloadStatus {
         app_id,
@@ -247,16 +351,7 @@ pub async fn run(
         let system = if platform_for(&app, &req, &on_disk) == "linux" { "Linux" } else { "Windows" };
         return Err(format!("{} has no downloadable content for {system}", app.name));
     }
-    let mut servers = content_servers(&conn, cell_id).await?;
-    // A host the player picked goes first (the others stay as fallbacks).
-    if let Some(host) = preferred_host.filter(|h| depot::cdn::valid_host(h)) {
-        servers.retain(|s| s.host != host);
-        servers.insert(0, depot::Server { host, https: true, load: 0.0 });
-    }
-    let cdn = Arc::new(depot::Cdn::new(servers));
-    if cdn.server_count() == 0 {
-        return Err("Steam returned no HTTPS content servers".into());
-    }
+    let cdn = Arc::new(content_network(&conn, cell_id, preferred_host).await?);
     cdn.rank().await;
 
     let mut jobs = Vec::new();
@@ -283,15 +378,8 @@ pub async fn run(
                 continue;
             }
         };
-        let code = request_code(&conn, app.app_id, d.id, gid, &req.branch).await;
-        let raw = cdn.manifest(d.id, gid, code).await.map_err(|e| e.to_string())?;
-        let mut manifest = depot::Manifest::from_cdn(&raw).map_err(|e| e.to_string())?;
-        manifest.decrypt_names(&key).map_err(|e| e.to_string())?;
-        let old_manifest = old
-            .iter()
-            .find(|(dep, _)| *dep == d.id)
-            .and_then(|(dep, m)| std::fs::read(req.steam_root.join("depotcache").join(format!("{dep}_{m}.manifest"))).ok())
-            .and_then(|b| depot::Manifest::parse(&b).ok());
+        let manifest = fetch_manifest(&conn, &cdn, app.app_id, d.id, gid, &req.branch, &key).await?;
+        let old_manifest = old.iter().find(|(dep, _)| *dep == d.id).and_then(|(dep, m)| cached_manifest(&req, *dep, *m, Some(&key)));
         installed.push((d.id, gid, size.max(manifest.original_size), d.dlc_app));
         jobs.push(depot::DepotJob { depot: d.id, manifest, key, old: old_manifest });
     }
@@ -328,7 +416,7 @@ pub async fn run(
             // finished files included, so the game is as it was.
             let added: Vec<&depot::Manifest> = manifests.iter().filter(|m| !on_disk.contains(&m.depot)).collect();
             if !fresh && !added.is_empty() {
-                remove_added(&req, &dir, &added, &old);
+                remove_added(&dir, &added, &installed_contents(&conn, app.app_id, &req, &old).await);
             }
             return Err(depot::Error::Cancelled.to_string());
         }
@@ -338,7 +426,7 @@ pub async fn run(
     // Leftovers of earlier interrupted attempts are junk once it's complete.
     remove_unfinished(&req, &dir, false);
     if !dropped.is_empty() {
-        remove_dropped(&req, &dir, &dropped, &manifests);
+        remove_dropped(&dir, &installed_contents(&conn, app.app_id, &req, &dropped).await, &manifests);
     }
     // Leave the same records Steam does, so both clients agree.
     let cache = req.steam_root.join("depotcache");
@@ -352,15 +440,10 @@ pub async fn run(
 
 /// Delete the files of depots that are no longer installed (a DLC turned
 /// off), except files another installed depot still has.
-fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept: &[depot::Manifest]) {
+fn remove_dropped(dir: &Path, dropped: &[depot::Manifest], kept: &[depot::Manifest]) {
     let norm = |s: &str| s.replace('\\', "/").to_lowercase();
     let keep: HashSet<String> = kept.iter().flat_map(|m| m.files.iter().map(|f| norm(&f.name))).collect();
-    let cache = req.steam_root.join("depotcache");
-    for (depot, gid) in dropped {
-        let Some(m) = std::fs::read(cache.join(format!("{depot}_{gid}.manifest"))).ok().and_then(|b| depot::Manifest::parse(&b).ok()) else {
-            tracing::warn!("depot {depot} dropped but its manifest isn't cached; its files stay");
-            continue;
-        };
+    for m in dropped {
         let mut removed = 0;
         for f in m.files.iter().filter(|f| !f.directory) {
             if keep.contains(&norm(&f.name)) {
@@ -372,20 +455,15 @@ fn remove_dropped(req: &InstallRequest, dir: &Path, dropped: &[(u32, u64)], kept
                 removed += 1;
             }
         }
-        tracing::info!("depot {depot} no longer installed: removed {removed} files");
+        tracing::info!("depot {} no longer installed: removed {removed} files", m.depot);
     }
 }
 
 /// After a cancelled update: delete the files of depots it was adding,
 /// except files the depots installed before also have.
-fn remove_added(req: &InstallRequest, dir: &Path, added: &[&depot::Manifest], before: &[(u32, u64)]) {
+fn remove_added(dir: &Path, added: &[&depot::Manifest], before: &[depot::Manifest]) {
     let norm = |s: &str| s.replace('\\', "/").to_lowercase();
-    let cache = req.steam_root.join("depotcache");
-    let keep: HashSet<String> = before
-        .iter()
-        .filter_map(|(d, g)| std::fs::read(cache.join(format!("{d}_{g}.manifest"))).ok().and_then(|b| depot::Manifest::parse(&b).ok()))
-        .flat_map(|m| m.files.into_iter().map(|f| norm(&f.name)))
-        .collect();
+    let keep: HashSet<String> = before.iter().flat_map(|m| m.files.iter().map(|f| norm(&f.name))).collect();
     let mut removed = 0;
     for m in added {
         for f in m.files.iter().filter(|f| !f.directory && !keep.contains(&norm(&f.name))) {
@@ -741,9 +819,7 @@ mod cancel_tests {
         let root = std::env::temp_dir().join(format!("sir-dl-aur02-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let game = root.join("steamapps").join("common").join("Game");
-        let cache = root.join("depotcache");
         std::fs::create_dir_all(&game).unwrap();
-        std::fs::create_dir_all(&cache).unwrap();
         let victim = root.join("steamapps").join("common").join("victim.txt");
         std::fs::write(&victim, b"precious").unwrap();
         std::fs::write(game.join("dlc.pak"), b"dlc").unwrap();
@@ -773,23 +849,12 @@ mod cancel_tests {
             ],
             ..Default::default()
         };
-        std::fs::write(cache.join("77_1.manifest"), bad_manifest.to_bytes()).unwrap();
-        let req = InstallRequest {
-            app_id: 1,
-            library: root.clone(),
-            steam_root: root.clone(),
-            branch: "public".into(),
-            language: "english".into(),
-            skip_dlc: vec![],
-            add_dlc: vec![],
-            platform: String::new(),
-        };
-        remove_dropped(&req, &game, &[(77, 1)], &[]);
+        remove_dropped(&game, std::slice::from_ref(&bad_manifest), &[]);
         assert!(victim.exists(), "remove_dropped deleted outside install dir!");
         assert!(!game.join("dlc.pak").exists());
 
         std::fs::write(game.join("dlc.pak"), b"dlc").unwrap();
-        remove_added(&req, &game, &[&bad_manifest], &[]);
+        remove_added(&game, &[&bad_manifest], &[]);
         assert!(victim.exists(), "remove_added deleted outside install dir!");
         assert!(!game.join("dlc.pak").exists());
         let _ = std::fs::remove_dir_all(&root);
